@@ -15,6 +15,7 @@ APPEND="console=ttyS0 quiet panic=-1"
 cd "$ROOT"
 python3 -m tpu.backend --socket "$SOCK" --size "${TPU_SIZE:-8}" --mode "${TPU_MODE:-fast}" --once --quiet &
 BACKEND=$!
+disown $BACKEND   # no "Terminated" notice when we stop it at exit
 trap 'kill $BACKEND 2>/dev/null || true; rm -f "$SOCK"' EXIT
 for _ in $(seq 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
 
