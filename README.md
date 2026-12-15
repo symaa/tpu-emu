@@ -19,6 +19,15 @@
 5. **`driver/` + `lib/` + `examples/` + `guest/`**：Linux driver（`/dev/tpu0`）、C 函式庫 `libtpu`、C 範例，以及在 QEMU 裡開機測試用的 Linux guest（第 ①②③ 層）。
 4. **`qemu/` + `tpu/backend.py`**：QEMU 虛擬 PCI 裝置 `tpu-pci`（第 ④ 層）。QEMU 端（C）負責暫存器、DMA、中斷；運算透過 socket 交給 Python 的第 ⑤ 層核心。規格見 [`docs/device.md`](docs/device.md)。
 
+## 怎麼使用
+
+| 想做什麼 | 需要 | 指令 |
+|---|---|---|
+| 看視覺化 | 瀏覽器 | 開 <https://symaa.github.io/tpu-emu/> |
+| 跑模擬器 | Python 3 + numpy | `python3 -m systolic`、`python3 -m tpu --mnist-size` |
+| 跑完整五層（VM 裡的 C 程式 → driver → QEMU → TPU） | 上面那些 + 編 QEMU 的工具 | `qemu/build.sh`、`guest/fetch.sh`、`guest/run.sh --selftest` |
+| 寫自己的 C 程式 | 再加 Linux 或 Docker | 照 `examples/hello_tpu.c` 寫一個 `examples/xxx.c`，跑 `guest/build.sh` 後在 guest 裡就有 `xxx` 指令 |
+
 需要 Python 3.8+ 與 numpy（測試另需 `pytest`，JS 交叉驗證需要 node），視覺化不需要任何安裝。
 
 ## 快速開始
@@ -34,7 +43,7 @@ python -m systolic --rows 4 --cols 4 -M 6 -K 10 -N 7 --trace trace.json
 python -m pytest tests
 ```
 
-視覺化：直接用瀏覽器打開 `viz/index.html`（`systolic.js` 要放在同一個資料夾）。
+視覺化：線上版 <https://symaa.github.io/tpu-emu/>，或直接用瀏覽器打開 `viz/index.html`（`systolic.js` 要放在同一個資料夾）。
 
 | 操作 | 按鍵 |
 |---|---|
@@ -169,7 +178,8 @@ tpu_mlp(t, X, batch, layers, nlayers, Y, &run);   // 多層 dense，中間結果
 ### 在 QEMU 裡開 Linux 測試
 
 ```bash
-guest/build.sh                  # 需要 Ubuntu 24.04 x86_64；macOS 請用下面的 docker 指令
+guest/fetch.sh                  # 下載建好的 guest（GitHub Release），不需要 Docker
+# 或自己建（driver / 範例改過之後要重建）：需要 Ubuntu 24.04 x86_64，macOS 用 docker
 #   docker run --rm --platform linux/amd64 -v "$PWD":/w -w /w ubuntu:24.04 guest/build.sh --deps
 guest/run.sh --selftest         # 開機 → 載入 tpu.ko → 跑 hello_tpu 和 tpu_selftest → 關機
 guest/run.sh                    # 互動 shell（Ctrl-A X 離開 QEMU）

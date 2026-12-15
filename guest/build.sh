@@ -32,15 +32,18 @@ KDIR=$WORK/x/usr/src/linux-headers-$KVER-generic
 
 step "building tpu.ko and the C examples"
 make -C "$ROOT/driver" KDIR="$KDIR" >/dev/null
-gcc -O2 -Wall -static -o "$WORK/hello_tpu" "$ROOT/examples/hello_tpu.c" "$ROOT/lib/libtpu.c"
-gcc -O2 -Wall -static -o "$WORK/tpu_selftest" "$ROOT/examples/tpu_selftest.c" "$ROOT/lib/libtpu.c"
+# every examples/*.c becomes /bin/<name> in the guest: drop your own program there
+mkdir -p "$WORK/bin" && rm -f "$WORK/bin"/*
+for src in "$ROOT"/examples/*.c; do
+    gcc -O2 -Wall -static -o "$WORK/bin/$(basename "$src" .c)" "$src" "$ROOT/lib/libtpu.c"
+done
 
 step "packing the initramfs"
 R=$WORK/initramfs
 rm -rf "$R" && mkdir -p "$R"/{bin,dev,proc,sys,lib/modules}
 cp "$WORK/x/usr/bin/busybox" "$R/bin/busybox"
 cp "$ROOT/driver/tpu.ko" "$R/lib/modules/"
-cp "$WORK/hello_tpu" "$WORK/tpu_selftest" "$R/bin/"
+cp "$WORK/bin"/* "$R/bin/"
 cp "$HERE/init" "$R/init" && chmod +x "$R/init"
 (cd "$R" && find . | cpio -o -H newc --quiet | gzip -9) > "$OUT/initramfs.cpio.gz"
 cp "$WORK/x/boot/vmlinuz-$KVER-generic" "$OUT/vmlinuz"
