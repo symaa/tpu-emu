@@ -3,9 +3,9 @@
 目標架構（由上而下）：
 
 ```
-① 應用程式（Guest VM）  tpu_matmul / MNIST 推論
-② 使用者端函式庫         矩陣運算 → TPU 指令
-③ Linux kernel driver    PCI、DMA、暫存器、中斷
+① 應用程式（Guest VM）  tpu_matmul / MNIST 推論      ← C 範例已完成
+② 使用者端函式庫         矩陣運算 → TPU 指令          ← 已完成（libtpu，C）
+③ Linux kernel driver    PCI、DMA、暫存器、中斷        ← 已完成
 ══════ VM 邊界 ══════
 ④ QEMU 虛擬 PCI 裝置     MMIO、DMA、中斷           ← 已完成
 ⑤ TPU 運算核心模型                                ← 已完成
@@ -16,6 +16,7 @@
 1. **`systolic/`**：cycle-accurate、weight-stationary（與 TPU v1 相同）的 systolic array，以及切 tile 的排程器。
 2. **`viz/index.html`**：瀏覽器視覺化，逐拍播放資料在陣列中的流動，適合上課 demo。
 3. **`tpu/`**：完整的 TPU 核心（第 ⑤ 層）：指令集、Unified Buffer、Weight FIFO、累加器、activation unit、DMA 介面。另附一個最小的 compiler（之後第 ② 層的雛形），用來產生測試程式。
+5. **`driver/` + `lib/` + `examples/` + `guest/`**：Linux driver（`/dev/tpu0`）、C 函式庫 `libtpu`、C 範例，以及在 QEMU 裡開機測試用的 Linux guest（第 ①②③ 層）。
 4. **`qemu/` + `tpu/backend.py`**：QEMU 虛擬 PCI 裝置 `tpu-pci`（第 ④ 層）。QEMU 端（C）負責暫存器、DMA、中斷；運算透過 socket 交給 Python 的第 ⑤ 層核心。規格見 [`docs/device.md`](docs/device.md)。
 
 需要 Python 3.8+ 與 numpy（測試另需 `pytest`，JS 交叉驗證需要 node），視覺化不需要任何安裝。
@@ -138,6 +139,56 @@ guest driver ──MMIO──▶ tpu-pci（QEMU，C）──socket──▶ tpu.
 
 用 MNIST 大小的 MLP（784→128→10，batch 32，16×16 陣列）走完整條 QEMU 路徑：結果與 numpy 相同，共 17,322 拍，和直接跑核心一致，實際耗時約 0.5 秒。
 
+## Linux driver 與 C 函式庫（第 ③② 層，`driver/`、`lib/`）
+
+C 程式照常在 VM 的 CPU 上執行，矩陣運算則呼叫 `libtpu` 交給 TPU，和 CUDA 的分工相同。TPU 本身只執行自己的指令集，不能直接跑任意 C 程式。
+
+```c
+tpu_t *t = tpu_open(NULL, 0);                     // 開 /dev/tpu0，mmap 一塊 DMA buffer
+tpu_matmul(t, A, W, C, M, K, N, &run);            // C(int32) = A(int8) x W(int8)
+tpu_mlp(t, X, batch, layers, nlayers, Y, &run);   // 多層 dense，中間結果留在晶片上
+```
+
+一次呼叫的流程：
+
+1. `libtpu` 把資料放進與 TPU 共用的 DMA buffer，並把運算切成 tile、翻成 TPU 指令。指令裡的位址是 buffer 內的 offset。
+2. 透過 `ioctl(TPU_IOC_RUN)` 交給 driver。
+3. driver 把程式複製到 kernel 自己的 buffer，避免檢查完後又被 user 改掉。接著逐條檢查每個 DMA 存取是否落在這個 process 的 buffer 內，再把 offset 換成 bus address（relocation，GPU driver 送 command buffer 時也是這樣做）。
+4. driver 寫暫存器啟動 TPU，然後睡著等 MSI 中斷。
+5. 醒來後讀回拍數等統計資料，返回 user space。
+
+- **driver**（`driver/tpu.c`）：
+  - PCI probe，使用 32-bit DMA mask（ISA 的位址是 32-bit），中斷用 MSI，退而求其次用 INTx。
+  - 每張卡一個 misc device：`/dev/tpu0`、`/dev/tpu1`……
+  - `mmap` 提供 DMA-coherent buffer，每個開啟的檔案各一塊，最大 4 MiB。
+  - ioctl 有 `INFO`、`RUN`、`RESET`，逾時會自動 reset 裝置。
+  - `/sys/class/misc/tpu0/stats` 可以看統計。
+  - 介面定義在 `driver/tpu_uapi.h`。
+- **libtpu**（`lib/libtpu.c`）：`tpu/compiler.py` 的 C 版，另外附 CPU 參考實作 `tpu_ref_matmul` / `tpu_ref_mlp` 用來對答案。
+
+### 在 QEMU 裡開 Linux 測試
+
+```bash
+guest/build.sh                  # 需要 Ubuntu 24.04 x86_64；macOS 請用下面的 docker 指令
+#   docker run --rm --platform linux/amd64 -v "$PWD":/w -w /w ubuntu:24.04 guest/build.sh --deps
+guest/run.sh --selftest         # 開機 → 載入 tpu.ko → 跑 hello_tpu 和 tpu_selftest → 關機
+guest/run.sh                    # 互動 shell（Ctrl-A X 離開 QEMU）
+TPU_SIZE=16 guest/run.sh        # 換成 16x16 陣列；TPU_CYCLE_NS=1 則模擬 1 GHz 的延遲
+```
+
+`guest/build.sh` 會產生以下內容：
+
+- 下載 Ubuntu 的 6.8 kernel 與 headers，並用 headers 編譯 `tpu.ko`。
+- 把 C 範例編成 static binary。
+- 用 busybox 做成 initramfs。
+
+`tpu_selftest` 會檢查以下項目：
+
+- 各種形狀的矩陣乘與 MLP，結果和 CPU 算的一致。
+- driver 會拒絕超出 buffer 的讀取，以及超大 stride 的寫入。
+- 錯誤 opcode 由裝置回報錯誤，之後裝置仍然可以正常使用。
+- MNIST 大小的 MLP 拍數和 Python 核心算的完全相同：16×16 是 17,322 拍，8×8 是 55,460 拍。
+
 ### Compiler（`tpu/compiler.py`，第 ② 層的雛形）
 
 - `tpu_matmul(A, W, cfg)`：int8 × int8 → int32。
@@ -164,6 +215,18 @@ tpu/
 qemu/
   hw/misc/tpu_pci.c   QEMU 裝置 tpu-pci
   build.sh            把裝置加進 QEMU 並編譯
+driver/
+  tpu.c         Linux driver：PCI、/dev/tpuN、mmap DMA buffer、ioctl、位址檢查與 relocation、MSI
+  tpu_uapi.h    user space 介面（ioctl、struct）
+lib/
+  libtpu.[ch]   C 函式庫：程式產生、tpu_matmul、tpu_mlp、CPU 參考實作
+examples/
+  hello_tpu.c     最小範例：2x3 乘 3x2
+  tpu_selftest.c  在 guest 裡跑的完整自我測試
+guest/
+  build.sh      建 guest（kernel + initramfs）
+  run.sh        啟動 backend 與 QEMU 開機
+  init          initramfs 的 /init
 docs/
   device.md     裝置規格：暫存器表、錯誤碼、driver 流程、socket 協定
 tests/
@@ -171,12 +234,11 @@ tests/
   test_array.py              對照 numpy（兩種模式 × 13 種大小）、拍數公式、時序、hazard
   test_js_matches_python.py  JS 與 Python 的 trace 逐欄位相同
   test_qemu_device.py        經過 QEMU 的完整路徑（沒有編 QEMU 時自動略過）
+  test_guest.py              開 Linux guest 跑 C 自我測試（8x8 與 16x16；需要 guest 映像）
 ```
 
 ## 之後擴充成 API → driver → systolic array
 
-第 ⑤、④ 層已完成。接下來：
+第 ⑤④③② 層已完成，① 有 C 範例。接下來：
 
-1. **③ Linux kernel driver**：PCI probe、DMA buffer、中斷、`/dev/tpu` + ioctl。
-2. **② 使用者端函式庫**：把 `tpu/compiler.py` 搬到 guest 裡，用 mmap 的 buffer 組程式。
-3. **① MNIST 推論**：訓練小型 MLP、量化成 int8，在 VM 裡跑。
+1. **① 真的 MNIST 推論**：訓練小型 MLP、量化成 int8，在 VM 裡用 `tpu_mlp` 辨識手寫數字並計算準確率。

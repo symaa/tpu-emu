@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Build the test guest: an Ubuntu kernel, plus an initramfs with busybox,
+# the tpu driver and the C examples.  Needs an Ubuntu 24.04 (x86_64) machine
+# or container, e.g. on macOS:
+#   docker run --rm --platform linux/amd64 -v "$PWD":/w -w /w ubuntu:24.04 guest/build.sh --deps
+# Output: guest/out/vmlinuz, guest/out/initramfs.cpio.gz
+set -euo pipefail
+
+KVER=${KVER:-6.8.0-155}
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(dirname "$HERE")
+WORK=$HERE/work
+OUT=$HERE/out
+
+if [ "${1:-}" = "--deps" ]; then
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential cpio kmod >/dev/null
+fi
+
+mkdir -p "$WORK/debs" "$OUT"
+cd "$WORK/debs"
+for pkg in linux-image-$KVER-generic linux-headers-$KVER linux-headers-$KVER-generic busybox-static; do
+    ls ${pkg}_*.deb >/dev/null 2>&1 || apt-get download "$pkg"
+done
+rm -rf "$WORK/x" && mkdir -p "$WORK/x"
+for d in *.deb; do dpkg-deb -x "$d" "$WORK/x"; done
+KDIR=$WORK/x/usr/src/linux-headers-$KVER-generic
+
+# driver and examples
+make -C "$ROOT/driver" KDIR="$KDIR" >/dev/null
+gcc -O2 -Wall -static -o "$WORK/hello_tpu" "$ROOT/examples/hello_tpu.c" "$ROOT/lib/libtpu.c"
+gcc -O2 -Wall -static -o "$WORK/tpu_selftest" "$ROOT/examples/tpu_selftest.c" "$ROOT/lib/libtpu.c"
+
+# initramfs
+R=$WORK/initramfs
+rm -rf "$R" && mkdir -p "$R"/{bin,dev,proc,sys,lib/modules}
+cp "$WORK/x/usr/bin/busybox" "$R/bin/busybox"
+cp "$ROOT/driver/tpu.ko" "$R/lib/modules/"
+cp "$WORK/hello_tpu" "$WORK/tpu_selftest" "$R/bin/"
+cp "$HERE/init" "$R/init" && chmod +x "$R/init"
+(cd "$R" && find . | cpio -o -H newc --quiet | gzip -9) > "$OUT/initramfs.cpio.gz"
+cp "$WORK/x/boot/vmlinuz-$KVER-generic" "$OUT/vmlinuz"
+ls -la "$OUT"

@@ -1,0 +1,26 @@
+#!/bin/busybox sh
+# /init of the test guest: load the TPU driver, then run the self-test or a shell.
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+echo 0 > /proc/sys/kernel/printk_ratelimit 2>/dev/null
+echo "=== tpu-emu guest: $(uname -sr) ==="
+echo "--- PCI devices (1234:7470 is the TPU)"
+for d in /sys/bus/pci/devices/*; do
+    echo "  ${d##*/}  $(cat $d/vendor):$(cat $d/device)  class $(cat $d/class)"
+done
+echo "--- loading tpu.ko"
+insmod /lib/modules/tpu.ko
+dmesg | grep -E "\] tpu[ :]" | sed 's/^/  /'
+[ -e /dev/tpu0 ] && echo "  /dev/tpu0 ready: $(cat /sys/class/misc/tpu0/stats)"
+case " $(cat /proc/cmdline) " in
+*" tpu=selftest "*)
+    echo "--- /bin/hello_tpu"; /bin/hello_tpu
+    echo "--- /bin/tpu_selftest"; /bin/tpu_selftest
+    echo "  driver stats: $(cat /sys/class/misc/tpu0/stats)"
+    poweroff -f ;;
+*)
+    echo "Try: hello_tpu, tpu_selftest, cat /sys/class/misc/tpu0/stats.  Ctrl-A X quits QEMU."
+    exec setsid cttyhack sh ;;
+esac
