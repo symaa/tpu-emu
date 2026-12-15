@@ -1,1 +1,147 @@
-# tpu-emu
+# TPU Emulation
+
+目標架構（由上而下）：
+
+```
+① 應用程式（Guest VM）  tpu_matmul / MNIST 推論
+② 使用者端函式庫         矩陣運算 → TPU 指令
+③ Linux kernel driver    PCI、DMA、暫存器、中斷
+══════ VM 邊界 ══════
+④ QEMU 虛擬 PCI 裝置     MMIO、DMA、中斷
+⑤ TPU 運算核心模型       ← 本 repo 目前完成的部分
+```
+
+目前內容：
+
+1. **`systolic/`**：cycle-accurate、weight-stationary（與 TPU v1 相同）的 systolic array，以及切 tile 的排程器。
+2. **`viz/index.html`**：瀏覽器視覺化，逐拍播放資料在陣列中的流動，適合上課 demo。
+3. **`tpu/`**：完整的 TPU 核心（第 ⑤ 層）：指令集、Unified Buffer、Weight FIFO、累加器、activation unit、DMA 介面。另附一個最小的 compiler（之後第 ② 層的雛形），用來產生測試程式。
+
+需要 Python 3.8+ 與 numpy（測試另需 `pytest`，JS 交叉驗證需要 node），視覺化不需要任何安裝。
+
+## 快速開始
+
+```bash
+# 4x4 陣列，A 4x8、W 8x8（共 4 個 tile），同時跑兩種模式並比較拍數
+python -m systolic
+
+# 自訂大小，並匯出 trace 給視覺化使用（預設匯出「Tile 重疊」模式，加 --no-overlap 匯出另一種）
+python -m systolic --rows 4 --cols 4 -M 6 -K 10 -N 7 --trace trace.json
+
+# 測試（含「JS 版與 Python 版 trace 完全相同」的交叉驗證，需要 node）
+python -m pytest tests
+```
+
+視覺化：直接用瀏覽器打開 `viz/index.html`（`systolic.js` 要放在同一個資料夾）。
+
+| 操作 | 按鍵 |
+|---|---|
+| 播放 / 暫停 | Space |
+| 下一拍 / 上一拍 | → / ← |
+| 回開頭 / 跳到結尾 | Home / End |
+
+- 可調整陣列大小（最大 8×8）與 M、K、N。K、N 比陣列大時，W 會自動切成多個 tile。
+- **「Tile 重疊」開關**：切換「逐 tile 排空」與「權重 double buffering」兩種模式，側欄會顯示兩種模式的總拍數比較。
+- **時間軸**：三條色帶分別是「W 載入 / A 送入 / 輸出」，顏色代表 tile。重疊模式下可以看到不同 tile 的色帶互相交疊。
+- 晶片顏色代表 tile，深淺代表輸出的第幾列（m）。方形是權重（虛線框 = 還在 shift chain 中），圓角是部分和 Σ。
+- 每個 PE 有 bank0 / bank1 兩組權重，黑框標示這一拍用的是哪一組。點任一個 PE 會顯示細節。
+- 虛線框的 PE 是 zero padding（tile 比陣列小時）。
+- 「手動輸入 A / W」可以填自己的矩陣；「📂 載入 trace.json」可以重播 Python 匯出的 trace。
+
+## 資料流（weight-stationary）
+
+計算 `C = A · W`，A 是 M×K、W 是 K×N，陣列是 R×C。
+
+**分塊（tile）**：W 被切成最多 R×C 的 tile（分塊矩陣乘法）：`C[:, nb] = Σ_kb A[:, kb] · W[kb, nb]`。每個 tile 是陣列上的一次「載入權重 + 串流 A」；K 方向的 tile 結果在累加器裡相加。
+
+對每個 tile：
+
+1. **權重載入**：W 的 tile 從頂端一列一列推入 shift chain（最後一列最先推入），R 拍後每個 PE 的 shift register 都拿到自己的權重，再存進（latch）該 tile 使用的 bank（tile t 用 bank `t % 2`）。
+2. **串流 A**：driver 每拍送出 A 的一列；經過 skew 延遲線（第 k 列延遲 k 拍）後進入陣列。激活值每拍往右一格，部分和每拍往下一格，每個 PE 做 `Σout = Σin + a × w`。
+3. **輸出**：從底部流出的部分和寫進累加器 C。
+
+### 兩種排程
+
+| 模式 | 做法 | 4×4 陣列、A 4×8、W 8×8 |
+|---|---|---|
+| 逐 tile 排空 | 一個 tile 的輸出全部流出後，才開始載入下一個 tile 的權重 | 64 拍 |
+| Tile 重疊 | 下一個 tile 的權重在背景推入 shift chain；每個 PE 等「再前一個 tile」的最後一筆資料離開後，就把新權重存進那個 bank。A 緊接著前一個 tile 送入 | 32 拍 |
+
+重疊模式下，權重切換跟著資料的對角線 wavefront 一格一格推進，所以前一個 tile 還在排空時，下一個 tile 已經在陣列左上角開始計算。
+
+當 M ≥ R 時，權重載入完全被藏起來，A 每拍都能送入，總拍數 = 第一次載入 + `tile 數 × M` + `R + C − 1`（測試 `test_overlap_is_faster_and_hides_weight_loads` 驗證這件事）。M 太小時，權重載入（每個 tile R 拍）跟不上計算，時間軸上會出現空隙。這也是 TPU 需要大 batch 的原因之一。
+
+模擬是 cycle-accurate 的：每一拍所有暫存器的新值都只由上一拍的狀態算出，資料一拍最多移動一個 PE。硬體會自己檢查 hazard：如果某個 tile 的資料抵達 PE 時，對應的 bank 還不是這個 tile 的權重，就丟出 `HazardError`。所有測試（兩種模式、各種大小）都在這個檢查下通過，代表重疊排程是安全的。
+
+## TPU 核心（第 ⑤ 層，`tpu/`）
+
+```bash
+python -m tpu                    # 小型 2 層 MLP，8x8 陣列，cycle-accurate
+python -m tpu --mnist-size       # 784 -> 128 -> 10、batch 32、16x16 陣列
+python -m tpu --show-program     # 印出每一道指令
+```
+
+```
+host memory --DMA--> Unified Buffer (int8) ----------> 矩陣單元（systolic array）
+host memory --DMA--> Weight FIFO (int8 tiles) -------> 矩陣單元
+                     矩陣單元 --> 累加器 (int32) --> Activation (ReLU + 量化) --> Unified Buffer
+                     Unified Buffer / 累加器 --DMA--> host memory
+```
+
+### 指令集（`tpu/isa.py`）
+
+每道指令固定 32 bytes（little-endian），可以直接放在 host（guest）記憶體裡，讓裝置用 DMA 讀取。這就是之後 QEMU 裝置與 kernel driver 之間傳遞的格式。
+
+| 指令 | 運算元 | 作用 |
+|---|---|---|
+| `READ_HOST_MEMORY` | host_addr, ub_row, rows, cols, stride | host → Unified Buffer（int8） |
+| `READ_WEIGHTS` | host_addr, rows, cols, stride | host → Weight FIFO（一個 R×C tile） |
+| `MATMUL` | ub_row, acc_row, rows｜flag ACCUMULATE | 取出 FIFO 的 tile，UB × W → 累加器（覆寫或累加） |
+| `ACTIVATE` | acc_row, ub_row, rows｜func, shift | ReLU／無，右移 + 四捨五入 + 飽和成 int8 → UB |
+| `WRITE_HOST_MEMORY` | src_row, host_addr, rows, cols, stride｜flag FROM_ACC | UB（int8）或累加器（int32）→ host |
+| `SYNC` / `HALT` | – | 同步 / 結束 |
+
+### 執行模型
+
+- 裝置只透過 `HostMemory`（`read(addr, n)` / `write(addr, data)`）存取外部記憶體。測試用 bytearray；QEMU 裝置會改成對 guest RAM 做 DMA。`TPUCore.run_from_host(addr, count)` 就是裝置被敲 doorbell 後要做的事。
+- 連續的 `READ_WEIGHTS` / `MATMUL` 會一起送進 systolic array 的排程器，所以 tile 重疊（double buffering）在指令層一樣有效。
+- `mode="cycle"`：逐拍模擬 systolic array。`mode="fast"`：用 numpy 算結果，拍數由 `estimate_cycles` 計算。測試確認兩種模式的結果與拍數完全相同（7 種陣列大小 × 兩種排程 × 隨機工作），所以跑 MNIST 這種大小時用 fast 模式，幾十毫秒就能完成。
+- 陣列外的成本用簡單模型（都在 `TPUConfig` 裡可調）：DMA = 延遲 + bytes / 頻寬；ACTIVATE 每拍處理一列；重疊模式下，除了第一個 tile 之外的權重 DMA 會被矩陣運算遮蓋。
+- 統計會分類回報：`dma_in`、`weights`、`matmul`、`activate`、`dma_out` 各花多少拍，以及陣列使用率。
+- 錯誤（FIFO 溢位、MATMUL 前沒有載入權重、列數越界、DMA 超出 host 記憶體、累加器 int32 溢位）會丟出 `DeviceError`，之後可對應到裝置的錯誤狀態暫存器。
+
+### Compiler（`tpu/compiler.py`，第 ② 層的雛形）
+
+- `tpu_matmul(A, W, cfg)`：int8 × int8 → int32。
+- `tpu_mlp(X, layers, cfg)`：多層 int8 dense layer（ReLU + 量化），中間結果留在 Unified Buffer，不回 host。
+- `mlp_reference(X, layers)`：numpy 版的同一套運算，用來對答案。
+
+## 檔案
+
+```
+systolic/
+  array.py      硬體：PE（兩組權重 bank）、weight shift chain、skew 延遲線、hazard 檢查
+  driver.py     切 tile、排程（逐 tile / 重疊）、累加器；run_matmul() 回傳 C、拍數、trace
+  __main__.py   命令列 demo
+viz/
+  index.html    視覺化
+  systolic.js   與 array.py + driver.py 等價的 JS 版（瀏覽器端即時模擬用）
+tpu/
+  isa.py        指令集、32-byte 編碼、組譯 / 反組譯
+  core.py       TPU 核心：UB、Weight FIFO、累加器、activation、DMA、週期統計
+  compiler.py   矩陣運算 → 指令（tpu_matmul、tpu_mlp）
+  __main__.py   MLP demo
+tests/
+  test_tpu.py                指令編解碼、fast 模式拍數 = cycle-accurate、對照 numpy、錯誤情況
+  test_array.py              對照 numpy（兩種模式 × 13 種大小）、拍數公式、時序、hazard
+  test_js_matches_python.py  JS 與 Python 的 trace 逐欄位相同
+```
+
+## 之後擴充成 API → driver → systolic array
+
+第 ⑤ 層已完成。接下來：
+
+1. **④ QEMU 虛擬 PCI 裝置**：MMIO 暫存器（程式位址、指令數、doorbell、狀態）、DMA、MSI 中斷。核心可以改寫成 C 放進 QEMU（保留 Python 版當正確答案，比對結果），或由 QEMU 透過 socket 轉給 Python。
+2. **③ Linux kernel driver**：PCI probe、DMA buffer、中斷、`/dev/tpu` + ioctl。
+3. **② 使用者端函式庫**：把 `tpu/compiler.py` 搬到 guest 裡，用 mmap 的 buffer 組程式。
+4. **① MNIST 推論**：訓練小型 MLP、量化成 int8，在 VM 裡跑。

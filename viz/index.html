@@ -1,0 +1,577 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Systolic Array 視覺化 · TPU Emulation</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --ink: #1d2330; --muted: #6b7280; --line: #d9dde4;
+    --pe: #ffffff; --pe-active: #fff7e0; --pe-border: #b9c0cc; --accent: #2b59c3;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
+    font-family: "Inter", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 8px 16px; background: var(--panel);
+    border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0 8px 0 0; font-weight: 700; }
+  .ctrl { display: flex; align-items: center; gap: 5px; font-size: 13px; color: var(--muted); }
+  .ctrl input[type=number] { width: 44px; padding: 3px 4px; font-size: 13px; }
+  button { font: inherit; font-size: 14px; padding: 5px 10px; border: 1px solid var(--line); background: #fff;
+    border-radius: 6px; cursor: pointer; color: var(--ink); }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .sep { width: 1px; height: 26px; background: var(--line); }
+  .toggle { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--ink);
+    padding: 4px 10px; border: 1px solid var(--line); border-radius: 999px; cursor: pointer; user-select: none; }
+  .toggle input { accent-color: var(--accent); width: 16px; height: 16px; }
+  main { display: flex; height: calc(100% - 52px); }
+  #stageWrap { flex: 1; position: relative; overflow: hidden; }
+  #stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+  aside { width: 380px; padding: 12px 16px; background: var(--panel); border-left: 1px solid var(--line);
+    overflow-y: auto; font-size: 14px; }
+  aside h3 { font-size: 12px; letter-spacing: .04em; color: var(--muted); margin: 14px 0 6px; }
+  #cycleBig { font-size: 28px; font-weight: 800; margin-right: 6px; }
+  .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    margin: 2px 3px 2px 0; color: #fff; }
+  .badge.gray { background: #e6e8ec; color: #555; }
+  #explain { line-height: 1.6; min-height: 70px; }
+  #explain code { background: #f1f3f6; padding: 0 4px; border-radius: 4px; }
+  table.mat { border-collapse: collapse; margin: 2px 0 6px; }
+  table.mat td { min-width: 24px; height: 22px; padding: 0 2px; text-align: center; border: 1px solid #e3e6eb;
+    font-size: 12px; font-variant-numeric: tabular-nums; transition: background .3s; }
+  table.mat td.partial { font-style: italic; }
+  table.mat td.flash { outline: 2px solid #111; outline-offset: -2px; }
+  table.mat td.bl { border-left: 2px solid #555; }
+  table.mat tr.bt td { border-top: 2px solid #555; }
+  .mats { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-start; }
+  .lbl { font-size: 12px; color: var(--muted); }
+  .bar { height: 10px; background: #eceef2; border-radius: 5px; overflow: hidden; }
+  .bar > div { height: 100%; background: var(--accent); transition: width .3s; }
+  #pinned { font-size: 13px; background: #f7f8fa; border: 1px solid var(--line); border-radius: 6px; padding: 8px; min-height: 40px; }
+  .cmp { display: grid; grid-template-columns: 92px 1fr 52px; gap: 4px 8px; align-items: center; font-size: 13px; }
+  .cmp .b { height: 14px; border-radius: 3px; background: #c9d3ea; }
+  .cmp .b.on { background: var(--accent); }
+  .cmp .cur { font-weight: 700; }
+  #timeline { position: relative; }
+  .tl-row { display: flex; align-items: center; height: 14px; margin: 2px 0; }
+  .tl-row .nm { width: 44px; font-size: 11px; color: var(--muted); flex: none; }
+  .tl-row .cells { display: flex; flex: 1; height: 12px; gap: 0; }
+  .tl-row .cells div { flex: 1; min-width: 1px; }
+  #tlCursor { position: absolute; top: 0; bottom: 0; width: 2px; background: #111; pointer-events: none; }
+  /* stage */
+  .pe { position: absolute; background: var(--pe); border: 2px solid var(--pe-border); border-radius: 10px;
+    transition: background .25s, border-color .25s, box-shadow .25s; cursor: pointer; }
+  .pe.active { background: var(--pe-active); border-color: #e0a100; box-shadow: 0 0 0 3px rgba(224,161,0,.18); }
+  .pe.pad { border-style: dashed; }
+  .pe.pinned { box-shadow: 0 0 0 3px rgba(43,89,195,.5); }
+  .pe .id { position: absolute; left: 7px; bottom: 5px; font-size: 10px; color: var(--muted); }
+  .pe .bk { position: absolute; top: 34px; font-size: 9px; color: #9aa1ad; }
+  .arrow { position: absolute; color: #aab1bd; font-size: 18px; line-height: 1; }
+  .chip { position: absolute; height: 24px; min-width: 40px; padding: 0 5px; border-radius: 6px; color: #fff;
+    font-size: 13px; font-weight: 700; display: flex; align-items: center; justify-content: center; white-space: nowrap;
+    font-variant-numeric: tabular-nums; transition: left var(--td, .45s) ease, top var(--td, .45s) ease, opacity .35s, outline-color .2s;
+    pointer-events: none; box-shadow: 0 1px 2px rgba(0,0,0,.2); outline: 3px solid transparent; }
+  .chip small { font-size: 9px; font-weight: 500; margin-left: 3px; opacity: .9; }
+  .chip.w { border-radius: 3px; }
+  .chip.w.shift { border: 2px dashed rgba(255,255,255,.9); opacity: .85; }
+  .chip.w.used { outline-color: #111; }
+  .chip.psum { border: 2px solid rgba(0,0,0,.35); border-radius: 12px; }
+  .lane-label { position: absolute; font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .lane { position: absolute; border: 1px dashed #c8cdd6; border-radius: 8px; }
+  .help { font-size: 12px; color: var(--muted); }
+  textarea { width: 100%; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+  details summary { cursor: pointer; color: var(--accent); font-size: 13px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Systolic Array · Weight-Stationary</h1>
+  <div class="ctrl">陣列 <input id="rows" type="number" min="1" max="8" value="4">×<input id="cols" type="number" min="1" max="8" value="4"></div>
+  <div class="ctrl">A: M<input id="M" type="number" min="1" max="24" value="4"> K<input id="K" type="number" min="1" max="24" value="8"></div>
+  <div class="ctrl">W: N<input id="N" type="number" min="1" max="24" value="8"></div>
+  <button id="btnRandom" title="隨機產生 A、W 並重新模擬">🎲 隨機</button>
+  <label class="toggle" title="權重 double buffering：下一個 tile 的權重在背景載入，A 緊接著送入"><input id="overlap" type="checkbox" checked> Tile 重疊</label>
+  <div class="sep"></div>
+  <button id="btnFirst" title="回到開頭 (Home)">⏮</button>
+  <button id="btnPrev" title="上一拍 (←)">◀</button>
+  <button id="btnPlay" class="primary" title="播放 / 暫停 (Space)">▶ 播放</button>
+  <button id="btnNext" title="下一拍 (→)">▶|</button>
+  <button id="btnLast" title="跳到結尾 (End)">⏭</button>
+  <div class="ctrl">速度 <input id="speed" type="range" min="100" max="2000" step="50" value="800"><span id="speedLbl"></span></div>
+  <label class="ctrl" style="cursor:pointer">📂 載入 trace.json<input id="file" type="file" accept=".json" style="display:none"></label>
+</header>
+<main>
+  <div id="stageWrap"><div id="stage"></div></div>
+  <aside>
+    <div><span id="cycleBig">Cycle –</span><span class="help" id="cycleSub"></span></div>
+    <div id="badges" style="margin-top:4px"></div>
+    <h3>這一拍發生什麼事</h3>
+    <div id="explain"></div>
+    <h3>總拍數比較（同一組矩陣）</h3>
+    <div class="cmp" id="cmp"></div>
+    <h3>時間軸（每格一拍，顏色 = tile）</h3>
+    <div id="timeline"></div>
+    <h3>PE 使用率（本拍 / 累計）</h3>
+    <div class="bar"><div id="utilNow" style="width:0"></div></div>
+    <div class="help" id="utilTxt" style="margin-top:4px"></div>
+    <h3>矩陣（粗線 = tile 邊界）</h3>
+    <div class="mats">
+      <div><div class="lbl">A (M×K)</div><div id="matA"></div></div>
+      <div><div class="lbl">W (K×N)</div><div id="matW"></div></div>
+    </div>
+    <div class="lbl">C = A·W（累加器；斜體 = 還在累加的部分和）</div><div id="matC"></div>
+    <h3>Tiles</h3>
+    <div id="legend" class="help"></div>
+    <h3>點選 PE 看計算細節</h3>
+    <div id="pinned" class="help">點任一個 PE。</div>
+    <details>
+      <summary>手動輸入 A / W</summary>
+      <div class="help">每列一行、數字用空白或逗號分隔。</div>
+      <div class="lbl" style="margin-top:6px">A</div><textarea id="taA" rows="4"></textarea>
+      <div class="lbl">W</div><textarea id="taW" rows="4"></textarea>
+      <button id="btnApply" style="margin-top:6px">套用</button>
+      <div id="err" style="color:#c0392b;font-size:12px"></div>
+    </details>
+  </aside>
+</main>
+<script src="systolic.js"></script>
+<script>
+"use strict";
+const HUES = [215, 25, 140, 350, 178, 45, 280, 320, 95, 200, 10, 255];
+const tileColor = (t, m = 0) => `hsl(${HUES[t % HUES.length]}, 62%, ${34 + (m % 4) * 7}%)`;
+const S = 112, G = 30, Q = 46, WQ = 28, QUEUE_SLOTS = 6;
+const $ = id => document.getElementById(id);
+
+let trace = null, idx = -1, timer = null, pinned = null, other = null;
+let geo = {};
+
+// ---------------------------------------------------------------- data
+const randMat = (r, c) => Array.from({ length: r }, () => Array.from({ length: c }, () => Math.floor(Math.random() * 7) - 3));
+const parseMat = txt => txt.trim().split(/\n+/).map(l => l.trim().split(/[\s,]+/).map(Number));
+const matToText = m => m.map(r => r.join(" ")).join("\n");
+const fmt = v => (v === null || v === undefined) ? "" : (Number.isInteger(v) ? String(v) : v.toFixed(2));
+
+function build(rows, cols, A, W, overlap) {
+  try {
+    const res = Systolic.runMatmul(A, W, rows, cols, overlap);
+    const alt = Systolic.runMatmul(A, W, rows, cols, !overlap);
+    setTrace(res.trace, alt.trace.cycles.length);
+    $("err").textContent = "";
+  } catch (e) { $("err").textContent = e.message; }
+}
+
+function setTrace(t, otherCycles) {
+  stop();
+  trace = t;
+  other = otherCycles === undefined ? null : otherCycles;
+  trace.M = trace.A.length; trace.K = trace.W.length; trace.N = trace.K ? trace.W[0].length : 0;
+  trace.kTiles = Math.ceil(trace.K / trace.rows);
+  $("rows").value = trace.rows; $("cols").value = trace.cols;
+  $("M").value = trace.M; $("K").value = trace.K; $("N").value = trace.N;
+  $("overlap").checked = !!trace.overlap;
+  $("taA").value = matToText(trace.A); $("taW").value = matToText(trace.W);
+  idx = -1; pinned = null;
+  // initial (before cycle 0) state: nothing pushed or issued yet
+  const c0 = trace.cycles[0];
+  trace.initial = {
+    w_pending: c0 && c0.w_tile === 0 ? { tile: 0, rows: [c0.top_w].concat(c0.w_pending ? c0.w_pending.rows : []) } : (c0 ? c0.w_pending : null),
+    a_pending: c0 ? c0.a_pending : [],  // cycle 0 never issues A: weights are not in place yet
+  };
+  layout();
+  render();
+}
+
+// -------------------------------------------------------------- layout
+function layout() {
+  const { rows, cols } = trace;
+  const stage = $("stage");
+  stage.innerHTML = "";
+  const L = 70 + QUEUE_SLOTS * Q, T = 70 + rows * WQ;
+  const W = L + cols * (S + G) + 50, H = T + rows * (S + G) + 90;
+  geo = { L, T, W, H, chips: new Map() };
+  stage.style.width = W + "px"; stage.style.height = H + "px";
+  const add = (cls, x, y, w, h, html) => {
+    const d = document.createElement("div"); d.className = cls;
+    Object.assign(d.style, { left: x + "px", top: y + "px" });
+    if (w) d.style.width = w + "px"; if (h) d.style.height = h + "px";
+    if (html !== undefined) d.innerHTML = html;
+    stage.appendChild(d); return d;
+  };
+  add("lane", 16, T - 8, L - 36, rows * (S + G) - G + 16);
+  add("lane-label", 20, T - 28, 0, 0, "A 佇列 + skew 延遲線 →");
+  add("lane", L - 8, 26, cols * (S + G) - G + 16, rows * WQ + 18);
+  add("lane-label", L - 4, 6, 0, 0, "權重 FIFO ↓（虛線 = 還在 shift chain 中，尚未存入 bank）");
+  const outY = T + rows * (S + G) - G + 14;
+  add("lane", L - 8, outY, cols * (S + G) - G + 16, 42);
+  add("lane-label", L - 4, outY + 46, 0, 0, "↓ 流向累加器 C");
+  geo.outY = outY + 8;
+  geo.pes = [];
+  for (let k = 0; k < rows; k++) {
+    geo.pes.push([]);
+    for (let n = 0; n < cols; n++) {
+      const x = L + n * (S + G), y = T + k * (S + G);
+      const pe = add("pe", x, y, S, S, `<span class="bk" style="left:8px">bank0</span><span class="bk" style="left:62px">bank1</span><span class="id">PE(${k},${n})</span>`);
+      pe.onclick = () => { pinned = (pinned && pinned[0] === k && pinned[1] === n) ? null : [k, n]; render(); };
+      geo.pes[k].push(pe);
+      if (n < cols - 1) add("arrow", x + S + 6, y + 52, 0, 0, "→");
+      if (k < rows - 1) add("arrow", x + 75, y + S + 6, 0, 0, "↓");
+    }
+    add("arrow", L - 22, T + k * (S + G) + 52, 0, 0, "→");
+  }
+  fit();
+}
+
+function fit() {
+  if (!trace) return;
+  const wrap = $("stageWrap");
+  const s = Math.min(wrap.clientWidth / geo.W, wrap.clientHeight / geo.H, 1.6);
+  const stage = $("stage");
+  stage.style.transform = `scale(${s})`;
+  stage.style.left = Math.max(0, (wrap.clientWidth - geo.W * s) / 2) + "px";
+  stage.style.top = Math.max(0, (wrap.clientHeight - geo.H * s) / 2) + "px";
+}
+window.addEventListener("resize", fit);
+
+const cellX = n => geo.L + n * (S + G);
+const cellY = k => geo.T + k * (S + G);
+const bankPos = (k, n, b) => [cellX(n) + 6 + b * 54, cellY(k) + 8];
+const shiftPos = (k, n) => [cellX(n) + 60, cellY(k) + 48];
+const actPos = (k, n) => [cellX(n) + 6, cellY(k) + 48];
+const psPos = (k, n) => [cellX(n) + 56, cellY(k) + 80];
+const queueX = d => geo.L - 34 - d * Q + 8;
+
+function chip(key, cls) {
+  let c = geo.chips.get(key);
+  if (!c) {
+    c = document.createElement("div"); c.className = "chip " + cls;
+    c.style.opacity = 0;
+    $("stage").appendChild(c); geo.chips.set(key, c);
+  }
+  c.dataset.seen = "1";
+  return c;
+}
+function place(c, [x, y], opacity, html, bg) {
+  c.style.left = x + "px"; c.style.top = y + "px"; c.style.opacity = opacity;
+  if (html !== undefined) c.innerHTML = html;
+  if (bg) c.style.background = bg;
+}
+
+// how many weight rows of `tile` were pushed up to and including cycle i
+function pushedRows(tile, i) {
+  let c = 0;
+  for (let j = 0; j <= i; j++) if (trace.cycles[j].w_tile === tile) c++;
+  return c;
+}
+
+// -------------------------------------------------------------- render
+function render() {
+  const { rows, cols } = trace;
+  const snap = idx >= 0 ? trace.cycles[idx] : null;
+  const wPend = snap ? snap.w_pending : trace.initial.w_pending;
+  const aPend = snap ? snap.a_pending : trace.initial.a_pending;
+  for (const c of geo.chips.values()) c.dataset.seen = "";
+
+  // ---- weights still in the FIFO (not pushed yet)
+  if (wPend) {
+    const P = wPend.rows.length;
+    wPend.rows.forEach((row, i) => {
+      const k = P - 1 - i;  // target array row (last row is pushed first)
+      row.forEach((v, n) => {
+        const c = chip(`w${wPend.tile}_${k}_${n}`, "w");
+        c.classList.add("shift"); c.classList.remove("used");
+        const [x] = shiftPos(0, n);
+        place(c, [x, geo.T - 16 - (i + 1) * WQ], 1, `${fmt(v)}<small>w</small>`, tileColor(wPend.tile));
+      });
+    });
+  }
+  if (snap) {
+    // ---- weights in the shift chain (not latched yet) and in the banks
+    let chainTile = null;
+    // newest tile in the chain; older values below it are just being shifted out
+    snap.pes.forEach(r => r.forEach(p => { if (p.w_shift_tile !== null && !p.latched) chainTile = Math.max(chainTile ?? -1, p.w_shift_tile); }));
+    const pushed = chainTile !== null ? pushedRows(chainTile, idx) : 0;
+    snap.pes.forEach((row, r) => row.forEach((p, n) => {
+      for (let b = 0; b < 2; b++) {
+        const t = p.bank_tile[b];
+        if (t === null) continue;
+        const c = chip(`w${t}_${r}_${n}`, "w");
+        c.classList.remove("shift"); c.classList.toggle("used", p.used_bank === b);
+        place(c, bankPos(r, n, b), 1, `${fmt(p.bank[b])}<small>w</small>`, tileColor(t));
+      }
+      if (p.w_shift_tile !== null && !p.latched && p.w_shift_tile === chainTile && r < pushed) {
+        const k = rows - pushed + r;  // target row of the value now at row r
+        const c = chip(`w${chainTile}_${k}_${n}`, "w");
+        c.classList.add("shift"); c.classList.remove("used");
+        place(c, shiftPos(r, n), 1, `${fmt(p.w_shift)}<small>w</small>`, tileColor(chainTile));
+      }
+    }));
+  }
+
+  // ---- activations: pending rows, skew delay lines, inside the array
+  aPend.forEach((pr, i) => {
+    const [vals, t, m] = pr;
+    if (!vals) return;
+    vals.forEach((v, k) => {
+      const d = i + 1 + k;
+      const c = chip(`a${t}_${m}_${k}`, "a");
+      place(c, [queueX(d), actPos(k, 0)[1]], d <= QUEUE_SLOTS ? 1 : 0, `${fmt(v)}<small>m${m}</small>`, tileColor(t, m));
+    });
+  });
+  if (snap) {
+    snap.delay.forEach((line, k) => line.forEach((tok, s) => {
+      if (!tok) return;
+      const [v, t, m] = tok;
+      place(chip(`a${t}_${m}_${k}`, "a"), [queueX(s + 1), actPos(k, 0)[1]], 1, `${fmt(v)}<small>m${m}</small>`, tileColor(t, m));
+    }));
+    snap.pes.forEach((row, k) => row.forEach((p, n) => {
+      if (p.act) {
+        const [v, t, m] = p.act;
+        place(chip(`a${t}_${m}_${k}`, "a"), actPos(k, n), 1, `${fmt(v)}<small>m${m}</small>`, tileColor(t, m));
+      }
+      if (p.psum) {
+        const [v, t, m] = p.psum;
+        place(chip(`s${t}_${m}_${n}`, "psum"), psPos(k, n), 1, `${fmt(v)}<small>Σ</small>`, tileColor(t, m));
+      }
+    }));
+    snap.bottom_out.forEach((tok, n) => {
+      if (!tok) return;
+      const [v, t, m] = tok;
+      const tl = trace.tiles[t];
+      const col = tl.n0 + n;
+      const real = col < tl.n1;
+      place(chip(`s${t}_${m}_${n}`, "psum"), [psPos(rows - 1, n)[0], geo.outY], real ? 1 : 0.25,
+        `${fmt(v)}<small>${real ? `→C[${m}][${col}]` : "pad"}</small>`, tileColor(t, m));
+    });
+  }
+  // chips not in this cycle's state fade out where they are (moving one step on)
+  for (const [key, c] of geo.chips) {
+    if (c.dataset.seen) continue;
+    if (c.style.opacity !== "0") {
+      if (key[0] === "a") c.style.left = (parseFloat(c.style.left) + (S + G) / 2) + "px";
+      if (key[0] === "s") c.style.top = (parseFloat(c.style.top) + 20) + "px";
+    }
+    c.style.opacity = 0;
+  }
+
+  // ---- PE highlight
+  for (let k = 0; k < rows; k++) for (let n = 0; n < cols; n++) {
+    const p = snap && snap.pes[k][n];
+    let pad = false;
+    if (p && p.act) { const tl = trace.tiles[p.act[1]]; pad = tl.k0 + k >= tl.k1 || tl.n0 + n >= tl.n1; }
+    geo.pes[k][n].classList.toggle("active", !!(p && p.act));
+    geo.pes[k][n].classList.toggle("pad", pad);
+    geo.pes[k][n].classList.toggle("pinned", !!(pinned && pinned[0] === k && pinned[1] === n));
+  }
+  renderSide(snap);
+}
+
+function tileBadge(t, text) { return `<span class="badge" style="background:${tileColor(t)}">${text}</span>`; }
+
+function renderSide(snap) {
+  const { rows, cols, M, K, N, A, W, tiles, kTiles } = trace;
+  const total = trace.cycles.length;
+  $("cycleBig").textContent = idx < 0 ? "Cycle –" : `Cycle ${idx}`;
+  $("cycleSub").textContent = `/ 共 ${total} 拍`;
+
+  // badges + explanation
+  let badges = "", ex = "";
+  if (!snap) {
+    ex = `計算 <code>C = A · W</code>：A 為 ${M}×${K}、W 為 ${K}×${N}，陣列 ${rows}×${cols}。<br>` +
+      `W 被切成 <b>${tiles.length} 個 tile</b>（分塊矩陣乘法），每個 tile 要載入陣列一次；K 方向的 tile 結果在累加器裡相加。<br>` +
+      `模式：<b>${trace.overlap ? "Tile 重疊（權重 double buffering）" : "逐 tile 排空"}</b>。按 ▶ 或 → 開始。`;
+  } else {
+    const prev = idx > 0 ? trace.cycles[idx - 1] : null;
+    const lines = [];
+    if (snap.w_tile !== null) {
+      const p = pushedRows(snap.w_tile, idx);
+      badges += tileBadge(snap.w_tile, `載入 W · tile ${snap.w_tile}`);
+      lines.push(`<b>權重：</b>tile ${snap.w_tile} 的第 ${rows - p} 列從頂端推入 shift chain（${p}/${rows}）。`);
+    }
+    // latches this cycle
+    const latched = {};
+    snap.pes.forEach((r, k) => r.forEach((p, n) => {
+      for (let b = 0; b < 2; b++) {
+        const before = prev ? prev.pes[k][n].bank_tile[b] : null;
+        if (p.bank_tile[b] !== null && p.bank_tile[b] !== before) latched[p.bank_tile[b]] = (latched[p.bank_tile[b]] || 0) + 1;
+      }
+    }));
+    for (const t in latched) lines.push(`<b>切換：</b>${latched[t]} 個 PE 把 tile ${t} 的權重存進 bank ${t % 2}（舊 tile 一離開該 PE 就換，沿對角線推進）。`);
+    if (snap.issue) {
+      const [t, m] = snap.issue;
+      badges += tileBadge(t, `送入 A · tile ${t}`);
+      const tl = tiles[t];
+      lines.push(`<b>送入：</b>A 第 ${m} 列的 [${tl.k0}:${tl.k1}) 段（tile ${t}），經過 skew 延遲線錯開進入各列。`);
+    }
+    const inFlight = new Set();
+    snap.pes.forEach(r => r.forEach(p => { if (p.act) inFlight.add(p.act[1]); }));
+    [...inFlight].sort((a, b) => a - b).forEach(t => { badges += tileBadge(t, `計算 · tile ${t}`); });
+    if (snap.acc_written.length) {
+      const parts = snap.acc_written.map(([m, n]) => {
+        const fin = snap.acc_count[m][n] === kTiles;
+        return `C[${m}][${n}]${fin ? " ✓" : ` (${snap.acc_count[m][n]}/${kTiles})`}`;
+      });
+      lines.push(`<b>累加器：</b>${parts.join("，")}`);
+    }
+    if (inFlight.size >= 2) lines.push(`<span style="color:#227a43"><b>兩個 tile 同時在陣列裡</b>：前一個還在排空，下一個已經開始算。</span>`);
+    if (snap.w_tile !== null && inFlight.size && !inFlight.has(snap.w_tile))
+      lines.push(`<span style="color:#227a43">權重載入和計算同時進行，載入時間被藏起來了。</span>`);
+    if (!snap.issue && snap.w_tile === null && inFlight.size === 0 && !snap.bottom_out.some(x => x)) {
+      lines.push(`<span class="help">等待權重存入 bank。</span>`);
+    } else if (!snap.issue && snap.w_tile === null && !trace.overlap && idx < total - 1 && snap.a_pending.length) {
+      lines.push(`<span class="help">逐 tile 模式：要等這個 tile 全部流出陣列，才開始載入下一個 tile（pipeline 排空，PE 閒置）。</span>`);
+    }
+    if (!snap.issue && snap.w_tile === null && trace.overlap && snap.a_pending.length && inFlight.size)
+      lines.push(`<span class="help">下一個 tile 的權重還沒存好（要等再前一個 tile 離開才能覆蓋它的 bank），A 暫停一拍。</span>`);
+    if (!badges) badges = `<span class="badge gray">排空</span>`;
+    ex = lines.join("<br>") || `<span class="help">資料在陣列內部傳遞。</span>`;
+  }
+  $("badges").innerHTML = badges;
+  $("explain").innerHTML = ex;
+
+  // comparison
+  if (other !== null) {
+    const seq = trace.overlap ? other : total, ovl = trace.overlap ? total : other;
+    const mx = Math.max(seq, ovl);
+    $("cmp").innerHTML =
+      `<span class="${!trace.overlap ? "cur" : ""}">逐 tile 排空</span><div class="b ${!trace.overlap ? "on" : ""}" style="width:${100 * seq / mx}%"></div><span>${seq} 拍</span>` +
+      `<span class="${trace.overlap ? "cur" : ""}">Tile 重疊</span><div class="b ${trace.overlap ? "on" : ""}" style="width:${100 * ovl / mx}%"></div><span>${ovl} 拍</span>` +
+      `<span></span><span class="help">重疊省下 ${(100 * (1 - ovl / seq)).toFixed(0)}% 的拍數</span><span></span>`;
+  } else $("cmp").innerHTML = `<span class="help" style="grid-column:1/4">（載入的 trace 只有一種模式）</span>`;
+
+  // timeline
+  const tlRow = (name, f) => `<div class="tl-row"><span class="nm">${name}</span><div class="cells">` +
+    trace.cycles.map(c => { const t = f(c); return `<div style="background:${t === null ? "#eef0f3" : tileColor(t)}"></div>`; }).join("") + `</div></div>`;
+  $("timeline").innerHTML =
+    tlRow("W 載入", c => c.w_tile) +
+    tlRow("A 送入", c => c.issue ? c.issue[0] : null) +
+    tlRow("輸出", c => { const o = c.bottom_out.find(x => x); return o ? o[1] : null; }) +
+    `<div id="tlCursor"></div>`;
+  const cur = $("tlCursor");
+  if (idx >= 0) { cur.style.display = ""; cur.style.left = `calc(44px + (100% - 44px) * ${(idx + 0.5) / total})`; }
+  else cur.style.display = "none";
+
+  // utilization
+  let activeNow = 0;
+  if (snap) snap.pes.forEach(r => r.forEach(p => { if (p.act) activeNow++; }));
+  const nPE = rows * cols;
+  $("utilNow").style.width = (100 * activeNow / nPE) + "%";
+  $("utilTxt").textContent = `本拍 ${activeNow}/${nPE} 個 PE 在算` +
+    (snap ? `；累計 ${(100 * snap.macs / (nPE * (idx + 1))).toFixed(1)}%` : "");
+
+  // matrices with tile boundaries
+  const activeTiles = new Set();
+  if (snap) snap.pes.forEach(r => r.forEach(p => { if (p.act) activeTiles.add(p.act[1]); }));
+  const tileOfW = (k, n) => tiles.find(t => k >= t.k0 && k < t.k1 && n >= t.n0 && n < t.n1);
+  const inA = new Set();
+  if (snap) snap.pes.forEach((r, k) => r.forEach(p => { if (p.act) { const tl = tiles[p.act[1]]; inA.add(`${p.act[2]},${tl.k0 + k}`); } }));
+  const table = (Mx, cell, colB, rowB) => {
+    let h = '<table class="mat">';
+    Mx.forEach((row, i) => {
+      h += `<tr class="${rowB && i > 0 && i % rowB === 0 ? "bt" : ""}">`;
+      row.forEach((v, j) => {
+        const { bg, cls = "", txt = fmt(v), fg } = cell(i, j, v);
+        h += `<td class="${cls} ${colB && j > 0 && j % colB === 0 ? "bl" : ""}" style="${bg ? `background:${bg};` : ""}${fg ? `color:${fg};font-weight:700` : ""}">${txt}</td>`;
+      });
+      h += "</tr>";
+    });
+    return h + "</table>";
+  };
+  $("matA").innerHTML = table(A, (m, k) => {
+    if (inA.has(`${m},${k}`)) { const t = tiles.find(t => activeTiles.has(t.id) && k >= t.k0 && k < t.k1); return { bg: tileColor(t ? t.id : 0, m), fg: "#fff" }; }
+    return {};
+  }, rows, 0);
+  $("matW").innerHTML = table(W, (k, n) => {
+    const t = tileOfW(k, n);
+    if (!t) return {};
+    return activeTiles.has(t.id) ? { bg: tileColor(t.id), fg: "#fff" } : { bg: `hsla(${HUES[t.id % HUES.length]}, 60%, 50%, .15)` };
+  }, cols, rows);
+  const Cm = snap ? snap.C : A.map(() => new Array(N).fill(0));
+  const cnt = snap ? snap.acc_count : A.map(() => new Array(N).fill(0));
+  const just = new Set(snap ? snap.acc_written.map(([m, n]) => `${m},${n}`) : []);
+  $("matC").innerHTML = table(Cm, (m, n, v) => {
+    const c = cnt[m][n];
+    if (c === 0) return { txt: "·", fg: null, cls: just.has(`${m},${n}`) ? "flash" : "" };
+    const t = tiles.find(t => n >= t.n0 && n < t.n1 && t.kb === c - 1);
+    if (c < kTiles) return { bg: `hsla(${HUES[t.id % HUES.length]}, 60%, 50%, .25)`, cls: "partial " + (just.has(`${m},${n}`) ? "flash" : "") };
+    return { bg: tileColor(t.id, m), fg: "#fff", cls: just.has(`${m},${n}`) ? "flash" : "" };
+  }, cols, 0);
+
+  $("legend").innerHTML = tiles.map(t => `${tileBadge(t.id, `tile ${t.id}`)} W[${t.k0}:${t.k1}, ${t.n0}:${t.n1}]`).join("<br>");
+
+  // pinned PE detail
+  if (pinned && pinned[0] < rows && pinned[1] < cols) {
+    const [k, n] = pinned;
+    const p = snap && snap.pes[k][n];
+    let h = `<b>PE(${k},${n})</b><br>`;
+    if (p) {
+      for (let b = 0; b < 2; b++) h += `bank${b}：${p.bank_tile[b] === null ? "空" : `${fmt(p.bank[b])}（tile ${p.bank_tile[b]}）`}${p.used_bank === b ? " ← 這拍使用" : ""}<br>`;
+      if (p.w_shift_tile !== null && !p.latched) h += `shift chain：${fmt(p.w_shift)}（tile ${p.w_shift_tile}，等待存入）<br>`;
+    }
+    if (p && p.act) {
+      const prev = idx > 0 ? trace.cycles[idx - 1] : null;
+      const above = k > 0 && prev ? prev.pes[k - 1][n].psum : null;
+      const sin = above === null ? 0 : above[0];
+      const [a, t, m] = p.act;
+      h += `計算 tile ${t}、輸出第 ${m} 列：<code>${fmt(sin)} + ${fmt(a)} × ${fmt(p.bank[p.used_bank])} = ${fmt(p.psum[0])}</code><br>` +
+        `<span class="help">${k === 0 ? "最上排 Σin = 0" : `Σin 來自 PE(${k - 1},${n})`}；a 來自左方</span>`;
+    } else h += `<span class="help">這一拍沒有計算。</span>`;
+    $("pinned").innerHTML = h;
+  } else $("pinned").innerHTML = `<span class="help">點任一個 PE。</span>`;
+}
+
+// ------------------------------------------------------------ controls
+function go(i) { idx = Math.max(-1, Math.min(trace.cycles.length - 1, i)); render(); }
+function stop() { if (timer) clearInterval(timer); timer = null; $("btnPlay").textContent = "▶ 播放"; }
+function play() {
+  if (idx >= trace.cycles.length - 1) go(-1);
+  $("btnPlay").textContent = "⏸ 暫停";
+  timer = setInterval(() => { if (idx >= trace.cycles.length - 1) stop(); else go(idx + 1); }, +$("speed").value);
+}
+$("btnPlay").onclick = () => timer ? stop() : play();
+$("btnNext").onclick = () => { stop(); go(idx + 1); };
+$("btnPrev").onclick = () => { stop(); go(idx - 1); };
+$("btnFirst").onclick = () => { stop(); go(-1); };
+$("btnLast").onclick = () => { stop(); go(trace.cycles.length - 1); };
+$("speed").oninput = () => {
+  $("speedLbl").textContent = $("speed").value + " ms/拍";
+  document.documentElement.style.setProperty("--td", Math.min(450, $("speed").value * 0.6) + "ms");
+  if (timer) { stop(); play(); }
+};
+$("speed").oninput();
+function readDims() {
+  return { rows: +$("rows").value, cols: +$("cols").value, M: +$("M").value, K: +$("K").value, N: +$("N").value };
+}
+$("btnRandom").onclick = () => { const d = readDims(); build(d.rows, d.cols, randMat(d.M, d.K), randMat(d.K, d.N), $("overlap").checked); };
+["rows", "cols", "M", "K", "N"].forEach(id => $(id).onchange = $("btnRandom").onclick);
+$("overlap").onchange = () => build(trace.rows, trace.cols, trace.A, trace.W, $("overlap").checked);
+$("btnApply").onclick = () => {
+  try {
+    const A = parseMat($("taA").value), W = parseMat($("taW").value);
+    if (A.flat().some(isNaN) || W.flat().some(isNaN)) throw new Error("有非數字的值");
+    build(+$("rows").value, +$("cols").value, A, W, $("overlap").checked);
+  } catch (e) { $("err").textContent = e.message; }
+};
+$("file").onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try { setTrace(JSON.parse(await f.text())); } catch (err) { $("err").textContent = "無法讀取 trace：" + err.message; }
+  e.target.value = ""; e.target.blur();
+};
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "TEXTAREA" || (e.target.tagName === "INPUT" && e.target.type !== "checkbox" && e.target.type !== "range")) return;
+  if (e.key === " ") { e.preventDefault(); $("btnPlay").onclick(); }
+  else if (e.key === "ArrowRight") { e.preventDefault(); $("btnNext").onclick(); }
+  else if (e.key === "ArrowLeft") { e.preventDefault(); $("btnPrev").onclick(); }
+  else if (e.key === "Home") $("btnFirst").onclick();
+  else if (e.key === "End") $("btnLast").onclick();
+});
+
+// default example: 4x4 array, A 4x8, W 8x8 -> 4 tiles, small integers
+build(4, 4,
+  [[1, 2, 0, 1, 1, 0, 2, 1], [0, 1, 3, 2, 2, 1, 0, 0], [2, 0, 1, 1, 0, 3, 1, 2], [1, 1, 1, 0, 1, 2, 0, 1]],
+  [[1, 0, 2, 1, 0, 1, 1, 0], [2, 1, 0, 0, 1, 0, 2, 1], [0, 1, 1, 2, 1, 1, 0, 0], [1, 2, 0, 1, 0, 2, 1, 1],
+   [0, 1, 1, 0, 2, 0, 1, 1], [1, 0, 0, 1, 1, 1, 0, 2], [2, 1, 1, 0, 0, 1, 1, 0], [0, 0, 1, 2, 1, 0, 2, 1]],
+  true);
+</script>
+</body>
+</html>
