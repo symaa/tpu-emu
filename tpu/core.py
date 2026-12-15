@@ -160,7 +160,13 @@ class TPUCore:
     # ------------------------------------------------------------ program
     def run(self, program: Union[bytes, Sequence[Instr]]) -> Stats:
         """Execute a program (bytes or a list of Instr) until HALT or the end."""
-        instrs = disassemble(program) if isinstance(program, (bytes, bytearray)) else list(program)
+        if isinstance(program, (bytes, bytearray)):
+            try:
+                instrs = disassemble(program)
+            except ValueError as e:
+                raise DeviceError(f"bad instruction: {e}") from None
+        else:
+            instrs = list(program)
         phase: List[tuple] = []
         for pc, ins in enumerate(instrs):
             self.stats.instructions += 1

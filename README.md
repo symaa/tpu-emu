@@ -7,8 +7,8 @@
 ② 使用者端函式庫         矩陣運算 → TPU 指令
 ③ Linux kernel driver    PCI、DMA、暫存器、中斷
 ══════ VM 邊界 ══════
-④ QEMU 虛擬 PCI 裝置     MMIO、DMA、中斷
-⑤ TPU 運算核心模型       ← 本 repo 目前完成的部分
+④ QEMU 虛擬 PCI 裝置     MMIO、DMA、中斷           ← 已完成
+⑤ TPU 運算核心模型                                ← 已完成
 ```
 
 目前內容：
@@ -16,6 +16,7 @@
 1. **`systolic/`**：cycle-accurate、weight-stationary（與 TPU v1 相同）的 systolic array，以及切 tile 的排程器。
 2. **`viz/index.html`**：瀏覽器視覺化，逐拍播放資料在陣列中的流動，適合上課 demo。
 3. **`tpu/`**：完整的 TPU 核心（第 ⑤ 層）：指令集、Unified Buffer、Weight FIFO、累加器、activation unit、DMA 介面。另附一個最小的 compiler（之後第 ② 層的雛形），用來產生測試程式。
+4. **`qemu/` + `tpu/backend.py`**：QEMU 虛擬 PCI 裝置 `tpu-pci`（第 ④ 層）。QEMU 端（C）負責暫存器、DMA、中斷；運算透過 socket 交給 Python 的第 ⑤ 層核心。規格見 [`docs/device.md`](docs/device.md)。
 
 需要 Python 3.8+ 與 numpy（測試另需 `pytest`，JS 交叉驗證需要 node），視覺化不需要任何安裝。
 
@@ -110,6 +111,33 @@ host memory --DMA--> Weight FIFO (int8 tiles) -------> 矩陣單元
 - 統計會分類回報：`dma_in`、`weights`、`matmul`、`activate`、`dma_out` 各花多少拍，以及陣列使用率。
 - 錯誤（FIFO 溢位、MATMUL 前沒有載入權重、列數越界、DMA 超出 host 記憶體、累加器 int32 溢位）會丟出 `DeviceError`，之後可對應到裝置的錯誤狀態暫存器。
 
+## QEMU 虛擬裝置（第 ④ 層，`qemu/`、`tpu/backend.py`）
+
+```bash
+qemu/build.sh                        # 下載 QEMU v11.1.4 到 ./qemu-src，加入 tpu-pci 後編譯（約 10 分鐘）
+python -m tpu.qtest --mnist-size     # 不開 guest，用 qtest 扮演 driver，整條路徑跑一次 MLP
+TPU_QEMU=qemu-src/build/qemu-system-x86_64 python -m pytest tests/test_qemu_device.py
+```
+
+```
+guest driver ──MMIO──▶ tpu-pci（QEMU，C）──socket──▶ tpu.backend（Python）──▶ TPUCore
+                           ▲                                │
+                           └──── DMA_READ / DMA_WRITE ──────┘（pci_dma_read/write 存取 guest RAM）
+```
+
+- **PCI 裝置**：vendor/device `1234:7470`，BAR0 是 4 KiB 的 MMIO 暫存器，支援 bus-master DMA，中斷用 MSI 或 INTx。
+- **暫存器**：ID、陣列大小、STATUS（BUSY/DONE/ERROR/READY）、CTRL（START/RESET）、IRQ_STATUS/ACK/ENABLE、程式位址與指令數、錯誤碼，以及上一個工作的拍數、MAC 數和五類拍數分解。
+- **`cycle-ns`**：設定後，裝置會依模型算出的拍數，在 *虛擬時間* 裡維持 BUSY，guest 就能看到真實硬體的延遲（`cycle-ns=1` 約等於 1 GHz）。
+- **為什麼運算放在 Python**：核心只維護一份，單元測試、視覺化和裝置用的都是同一份。QEMU 端只做匯流排上該做的事，寫法和 vhost-user、vfio-user 這類「裝置拆到外部 process」的做法一樣。
+- **測試**（`tests/test_qemu_device.py`，12 個）：
+  - 結果對照 numpy，拍數和直接跑核心相同。
+  - 中斷：觸發、ACK、遮罩。
+  - 連續多個工作。
+  - 錯誤情況：錯誤指令、DMA 位址錯誤、空程式、沒有 backend、忙碌時又 START、backend 中途斷線。
+  - 執行中 RESET：backend 確認中止前維持 BUSY，被中止工作的 DMA 一律丟棄。
+
+用 MNIST 大小的 MLP（784→128→10，batch 32，16×16 陣列）走完整條 QEMU 路徑：結果與 numpy 相同，共 17,322 拍，和直接跑核心一致，實際耗時約 0.5 秒。
+
 ### Compiler（`tpu/compiler.py`，第 ② 層的雛形）
 
 - `tpu_matmul(A, W, cfg)`：int8 × int8 → int32。
@@ -129,19 +157,26 @@ viz/
 tpu/
   isa.py        指令集、32-byte 編碼、組譯 / 反組譯
   core.py       TPU 核心：UB、Weight FIFO、累加器、activation、DMA、週期統計
-  compiler.py   矩陣運算 → 指令（tpu_matmul、tpu_mlp）
+  compiler.py   矩陣運算 → 指令（tpu_matmul、tpu_mlp、build_mlp）
+  backend.py    第 ④ 層的 Python 端：透過 socket 把核心提供給 QEMU 裝置
+  qtest.py      不開 guest 驅動 QEMU 裝置（PCI 設定、暫存器、guest RAM、中斷）
   __main__.py   MLP demo
+qemu/
+  hw/misc/tpu_pci.c   QEMU 裝置 tpu-pci
+  build.sh            把裝置加進 QEMU 並編譯
+docs/
+  device.md     裝置規格：暫存器表、錯誤碼、driver 流程、socket 協定
 tests/
   test_tpu.py                指令編解碼、fast 模式拍數 = cycle-accurate、對照 numpy、錯誤情況
   test_array.py              對照 numpy（兩種模式 × 13 種大小）、拍數公式、時序、hazard
   test_js_matches_python.py  JS 與 Python 的 trace 逐欄位相同
+  test_qemu_device.py        經過 QEMU 的完整路徑（沒有編 QEMU 時自動略過）
 ```
 
 ## 之後擴充成 API → driver → systolic array
 
-第 ⑤ 層已完成。接下來：
+第 ⑤、④ 層已完成。接下來：
 
-1. **④ QEMU 虛擬 PCI 裝置**：MMIO 暫存器（程式位址、指令數、doorbell、狀態）、DMA、MSI 中斷。核心可以改寫成 C 放進 QEMU（保留 Python 版當正確答案，比對結果），或由 QEMU 透過 socket 轉給 Python。
-2. **③ Linux kernel driver**：PCI probe、DMA buffer、中斷、`/dev/tpu` + ioctl。
-3. **② 使用者端函式庫**：把 `tpu/compiler.py` 搬到 guest 裡，用 mmap 的 buffer 組程式。
-4. **① MNIST 推論**：訓練小型 MLP、量化成 int8，在 VM 裡跑。
+1. **③ Linux kernel driver**：PCI probe、DMA buffer、中斷、`/dev/tpu` + ioctl。
+2. **② 使用者端函式庫**：把 `tpu/compiler.py` 搬到 guest 裡，用 mmap 的 buffer 組程式。
+3. **① MNIST 推論**：訓練小型 MLP、量化成 int8，在 VM 裡跑。

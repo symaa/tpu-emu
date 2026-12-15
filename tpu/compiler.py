@@ -147,21 +147,22 @@ def mlp_reference(X: np.ndarray, layers) -> np.ndarray:
     return h
 
 
-def tpu_mlp(X: np.ndarray, layers, cfg: TPUConfig) -> Tuple[np.ndarray, Stats, List[Instr]]:
-    """Run a chain of int8 dense layers on a fresh device; activations stay on chip."""
+def build_mlp(X: np.ndarray, layers, cfg: TPUConfig, al: Allocator):
+    """Plan an MLP for a device whose DMA sees host memory addresses from ``al``.
+
+    Returns (inputs, prog, y_addr, y_shape): ``inputs`` is a list of
+    (addr, bytes) the host must place in memory before running ``prog``.
+    """
     if cfg.rows != cfg.cols:
         raise ValueError("chaining layers needs a square array")
     X = np.asarray(X, dtype=np.int8)
     M, K = X.shape
-    al = Allocator()
     x_addr = al.alloc(X.size)
     w_addrs = [al.alloc(np.asarray(W).size) for W, _, _ in layers]
     N_out = np.asarray(layers[-1][0]).shape[1]
     y_addr = al.alloc(M * N_out)
-    host = RamHostMemory(al.next + 0x1000)
-    host.write_matrix(x_addr, X)
-    for (W, _, _), addr in zip(layers, w_addrs):
-        host.write_matrix(addr, W)
+    inputs = [(x_addr, X.tobytes())]
+    inputs += [(addr, np.asarray(W, dtype=np.int8).tobytes()) for (W, _, _), addr in zip(layers, w_addrs)]
     prog: List[Instr] = []
     h = load_matrix(prog, x_addr, M, K, 0, cfg)
     for (W, relu, shift), addr in zip(layers, w_addrs):
@@ -175,6 +176,16 @@ def tpu_mlp(X: np.ndarray, layers, cfg: TPUConfig) -> Tuple[np.ndarray, Stats, L
         h = dense(prog, h, addr, W.shape[1], cfg, out=("ub", out_base), relu=relu, shift=shift)
     store_matrix(prog, h, y_addr)
     prog.append(Instr(Op.HALT, []))
+    return inputs, prog, y_addr, (M, N_out)
+
+
+def tpu_mlp(X: np.ndarray, layers, cfg: TPUConfig) -> Tuple[np.ndarray, Stats, List[Instr]]:
+    """Run a chain of int8 dense layers on a fresh device; activations stay on chip."""
+    al = Allocator()
+    inputs, prog, y_addr, shape = build_mlp(X, layers, cfg, al)
+    host = RamHostMemory(al.next + 0x1000)
+    for addr, data in inputs:
+        host.write(addr, data)
     core = TPUCore(cfg, host)
     stats = core.run(prog)
-    return host.read_matrix(y_addr, (M, N_out)), stats, prog
+    return host.read_matrix(y_addr, shape), stats, prog
