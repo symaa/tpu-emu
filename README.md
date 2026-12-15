@@ -16,17 +16,156 @@
 1. **`systolic/`**：cycle-accurate、weight-stationary（與 TPU v1 相同）的 systolic array，以及切 tile 的排程器。
 2. **`viz/index.html`**：瀏覽器視覺化，逐拍播放資料在陣列中的流動，適合上課 demo。
 3. **`tpu/`**：完整的 TPU 核心（第 ⑤ 層）：指令集、Unified Buffer、Weight FIFO、累加器、activation unit、DMA 介面。另附一個最小的 compiler（之後第 ② 層的雛形），用來產生測試程式。
-5. **`driver/` + `lib/` + `examples/` + `guest/`**：Linux driver（`/dev/tpu0`）、C 函式庫 `libtpu`、C 範例，以及在 QEMU 裡開機測試用的 Linux guest（第 ①②③ 層）。
 4. **`qemu/` + `tpu/backend.py`**：QEMU 虛擬 PCI 裝置 `tpu-pci`（第 ④ 層）。QEMU 端（C）負責暫存器、DMA、中斷；運算透過 socket 交給 Python 的第 ⑤ 層核心。規格見 [`docs/device.md`](docs/device.md)。
+5. **`driver/` + `lib/` + `examples/` + `guest/`**：Linux driver（`/dev/tpu0`）、C 函式庫 `libtpu`、C 範例，以及在 QEMU 裡開機測試用的 Linux guest（第 ①②③ 層）。
 
 ## 怎麼使用
 
-| 想做什麼 | 需要 | 指令 |
+| 想做什麼 | 需要 | 怎麼做 |
 |---|---|---|
 | 看視覺化 | 瀏覽器 | 開 <https://symaa.github.io/tpu-emu/> |
 | 跑模擬器 | Python 3 + numpy | `python3 -m systolic`、`python3 -m tpu --mnist-size` |
-| 跑完整五層（VM 裡的 C 程式 → driver → QEMU → TPU） | 上面那些 + 編 QEMU 的工具 | `qemu/build.sh`、`guest/fetch.sh`、`guest/run.sh --selftest` |
-| 寫自己的 C 程式 | 再加 Linux 或 Docker | 照 `examples/hello_tpu.c` 寫一個 `examples/xxx.c`，跑 `guest/build.sh` 後在 guest 裡就有 `xxx` 指令 |
+| 在 VM 裡用 TPU 跑 C 程式 | 再加 QEMU | 照下面的教學 |
+
+## 教學：從下載到在 VM 裡用 TPU 跑自己的 C 程式
+
+以下指令在 macOS（Intel 或 Apple Silicon）和 Linux 上都能用，**不需要 Docker**。第一次做完大約要 20 到 30 分鐘，其中大部分時間是在編譯 QEMU。
+
+### 1. 下載程式碼、安裝工具
+
+```bash
+git clone https://github.com/symaa/tpu-emu.git
+cd tpu-emu
+pip3 install numpy pytest ziglang      # ziglang：在 Mac 上編譯給 VM 跑的 C 程式用
+
+# 編 QEMU 需要的工具
+brew install ninja pkg-config glib pixman                              # macOS
+# sudo apt install build-essential ninja-build pkg-config \
+#      libglib2.0-dev libpixman-1-dev python3-venv                     # Ubuntu / Debian
+```
+
+之後的指令都在 `tpu-emu` 資料夾裡執行。
+
+### 2. 編譯加上 TPU 的 QEMU（只需要做一次）
+
+```bash
+qemu/build.sh
+```
+
+這會下載 QEMU v11.1.4 到 `qemu-src/`，把虛擬 TPU 卡 `tpu-pci` 加進去，再編出 `qemu-src/build/qemu-system-x86_64`，大約需要 10 到 20 分鐘。想先確認 QEMU 和 TPU 能動，可以跑 `python3 -m tpu.qtest --mnist-size`，看到 `matches numpy = True` 就成功了。
+
+### 3. 下載 VM 映像（只需要做一次）
+
+```bash
+guest/fetch.sh
+```
+
+這會從 GitHub Release 下載兩個檔案到 `guest/out/`，並自動檢查 checksum：
+
+- `vmlinuz`：Linux kernel。
+- `initramfs.cpio.gz`：裡面有 TPU driver `tpu.ko`、`libtpu` 的範例程式，以及 busybox。
+
+### 4. 開機試跑
+
+```bash
+guest/run.sh --selftest
+```
+
+這個指令會依序做以下事情：
+
+1. 在背景啟動 TPU 核心（Python）。
+2. 用 QEMU 開一台插著 TPU 卡的 Linux VM。
+3. VM 載入 driver，跑 `hello_tpu` 和 `tpu_selftest`。
+4. 自動關機。
+
+最後看到 `ALL TESTS PASSED` 就代表整條路都通了。
+
+想自己在 VM 裡操作，就執行 `guest/run.sh`，會進到 VM 的 shell：
+
+```
+~ # hello_tpu                          # 2x3 乘 3x2，在 TPU 上算
+~ # tpu_selftest
+~ # cat /sys/class/misc/tpu0/stats     # driver 統計
+```
+
+要離開 QEMU，先按 **Ctrl-A** 再按 **X**。
+
+### 5. 寫自己的 C 程式
+
+C 程式本身在 VM 的 CPU 上執行，矩陣運算則呼叫 `libtpu` 交給 TPU，和 CUDA 的用法相同。TPU 只執行自己的指令集，沒辦法直接跑任意 C 程式。
+
+建立 `my_prog.c`，放在哪裡都可以：
+
+```c
+#include <stdio.h>
+#include "libtpu.h"
+
+int main(void)
+{
+    int8_t A[2][3] = { { 1, 2, 3 }, { 4, 5, 6 } };       // int8 輸入
+    int8_t W[3][2] = { { 7, 8 }, { 9, 10 }, { 11, 12 } };
+    int32_t C[2][2];                                     // int32 輸出
+    struct tpu_run run;                                  // 這次執行的統計
+
+    tpu_t *t = tpu_open(NULL, 0);                        // 打開 /dev/tpu0
+    if (!t) { perror("tpu_open"); return 1; }
+
+    int err = tpu_matmul(t, &A[0][0], &W[0][0], &C[0][0], 2, 3, 2, &run);
+    if (err) { printf("error: %s\n", tpu_strerror(err)); return 1; }
+
+    printf("C = [%d %d; %d %d], %llu cycles\n",
+           C[0][0], C[0][1], C[1][0], C[1][1], (unsigned long long)run.cycles);
+    tpu_close(t);
+    return 0;
+}
+```
+
+把它放進 VM 並執行：
+
+```bash
+guest/add.sh my_prog.c          # 編譯成 x86-64 Linux 執行檔，放進 VM 的 /bin/my_prog
+guest/run.sh --run my_prog      # 開機 → 執行 my_prog → 關機
+```
+
+```
+--- /bin/my_prog
+C = [58 64; 139 154], 89 cycles
+--- exit code 0
+```
+
+- 一次可以加好幾個：`guest/add.sh a.c b.c`。改完程式後重跑 `guest/add.sh` 就會更新。
+- 加進去的程式也會出現在互動模式（`guest/run.sh`）的 `/bin` 裡。
+- `guest/add.sh --clear` 會把加進去的程式全部移除。
+- 想看更完整的例子，可以參考 `examples/my_matmul.c`（隨機矩陣，和 CPU 的結果比對）和 `examples/tpu_selftest.c`（MLP、錯誤處理）。
+
+### libtpu 函式一覽（`lib/libtpu.h`）
+
+| 函式 | 作用 |
+|---|---|
+| `tpu_open(path, buf_size)` / `tpu_close(t)` | 打開或關閉 TPU。`path` 為 NULL 時用 `/dev/tpu0` |
+| `tpu_get_info(t)` | 陣列大小（`rows`、`cols`）、Unified Buffer 和累加器的列數 |
+| `tpu_matmul(t, A, W, C, M, K, N, &run)` | `C (int32, MxN) = A (int8, MxK) x W (int8, KxN)`，全部都是 row-major |
+| `tpu_mlp(t, X, M, layers, n, Y, &run)` | 多層 int8 dense layer（ReLU 與 requantize），中間結果留在 TPU 上 |
+| `tpu_ref_matmul` / `tpu_ref_mlp` | 同樣的運算在 CPU 上算一次，用來對答案 |
+| `tpu_strerror(err)` | 錯誤碼轉成文字 |
+| `tpu_emit` / `tpu_submit` | 自己寫 TPU 指令（指令集見下方「TPU 核心」一節） |
+
+函式回傳 0 代表成功。`run` 裡有這次的拍數（`cycles`）、MAC 數、指令數，以及各階段的拍數分解（`cyc[5]`）。
+
+### 調整 TPU
+
+```bash
+TPU_SIZE=16 guest/run.sh --run my_prog     # 16x16 陣列（預設 8x8）
+TPU_MODE=cycle guest/run.sh --run my_prog  # 逐拍模擬 systolic array（慢，但每一拍都真的算）
+TPU_CYCLE_NS=1 guest/run.sh --run my_prog  # VM 裡等待的時間 = 拍數 x 1 ns，模擬 1 GHz 硬體
+```
+
+### 常見問題
+
+- **`missing guest/out/vmlinuz`**：還沒做第 3 步，或是不在 `tpu-emu` 資料夾裡執行。
+- **`missing QEMU`**：還沒做第 2 步。如果 QEMU 編在別的地方，用 `TPU_QEMU=路徑` 指定。
+- **`need a compiler for x86-64 Linux`**：執行 `pip3 install ziglang`。
+- **改了 driver 或想重建 VM 映像**：需要 Linux（x86-64），或是用 Docker：`docker run --rm --platform linux/amd64 -v "$PWD":/w -w /w ubuntu:24.04 guest/build.sh --deps`。
 
 需要 Python 3.8+ 與 numpy（測試另需 `pytest`，JS 交叉驗證需要 node），視覺化不需要任何安裝。
 
@@ -232,10 +371,14 @@ lib/
   libtpu.[ch]   C 函式庫：程式產生、tpu_matmul、tpu_mlp、CPU 參考實作
 examples/
   hello_tpu.c     最小範例：2x3 乘 3x2
+  my_matmul.c     自己寫程式的範本：TPU 與 CPU 結果比對
   tpu_selftest.c  在 guest 裡跑的完整自我測試
 guest/
+  fetch.sh      從 GitHub Release 下載建好的 guest
+  add.sh        把自己的 C 程式編好放進 guest（不需重建、不需 Docker）
+  mkcpio.py     add.sh 用的 initramfs（cpio）產生器
   build.sh      建 guest（kernel + initramfs）
-  run.sh        啟動 backend 與 QEMU 開機
+  run.sh        啟動 backend 與 QEMU 開機（--selftest / --run PROG）
   init          initramfs 的 /init
 docs/
   device.md     裝置規格：暫存器表、錯誤碼、driver 流程、socket 協定

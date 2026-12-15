@@ -20,7 +20,12 @@ case " $(cat /proc/cmdline) " in
     echo "--- /bin/tpu_selftest"; /bin/tpu_selftest
     echo "  driver stats: $(cat /sys/class/misc/tpu0/stats)"
     poweroff -f ;;
+*" tpu.run="*)
+    prog=$(sed 's/.*tpu\.run=\([^ ]*\).*/\1/' /proc/cmdline)
+    echo "--- /bin/$prog"; "/bin/$prog"; echo "--- exit code $?"
+    poweroff -f ;;
 *)
+    echo "Added programs live in /bin too (guest/add.sh)."
     echo "Try: hello_tpu, tpu_selftest, cat /sys/class/misc/tpu0/stats.  Ctrl-A X quits QEMU."
     exec setsid cttyhack sh ;;
 esac

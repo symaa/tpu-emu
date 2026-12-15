@@ -35,7 +35,7 @@ make -C "$ROOT/driver" KDIR="$KDIR" >/dev/null
 # every examples/*.c becomes /bin/<name> in the guest: drop your own program there
 mkdir -p "$WORK/bin" && rm -f "$WORK/bin"/*
 for src in "$ROOT"/examples/*.c; do
-    gcc -O2 -Wall -static -o "$WORK/bin/$(basename "$src" .c)" "$src" "$ROOT/lib/libtpu.c"
+    gcc -O2 -Wall -static -I"$ROOT/lib" -o "$WORK/bin/$(basename "$src" .c)" "$src" "$ROOT/lib/libtpu.c"
 done
 
 step "packing the initramfs"

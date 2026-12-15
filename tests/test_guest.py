@@ -41,3 +41,17 @@ def test_guest_selftest(size):
     _, stats, _ = tpu_mlp(X, layers, TPUConfig(rows=size, cols=size, mode="fast"))
     line = next(l for l in out.splitlines() if "mlp 784-128-10 b32" in l)
     assert f"error 0, {stats.total_cycles} cycles" in line, line
+
+
+def test_add_own_program_and_run_it():
+    env = dict(os.environ, TPU_QEMU=QEMU)
+    g = os.path.join(ROOT, "guest")
+    subprocess.run([os.path.join(g, "add.sh"), "examples/my_matmul.c"], env=env, cwd=ROOT,
+                   check=True, capture_output=True)
+    try:
+        out = subprocess.run([os.path.join(g, "run.sh"), "--run", "my_matmul"], env=env, cwd=ROOT,
+                             capture_output=True, text=True, timeout=600).stdout
+    finally:
+        subprocess.run([os.path.join(g, "add.sh"), "--clear"], cwd=ROOT, capture_output=True)
+    assert "TPU result == CPU result" in out, out
+    assert "--- exit code 0" in out, out
