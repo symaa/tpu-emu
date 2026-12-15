@@ -12,11 +12,15 @@ ROOT=$(dirname "$HERE")
 WORK=$HERE/work
 OUT=$HERE/out
 
+step() { echo "==> $*"; }
+
 if [ "${1:-}" = "--deps" ]; then
+    step "installing build tools (slow under x86 emulation on Apple Silicon: several minutes)"
     apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential cpio kmod >/dev/null
 fi
 
+step "downloading Ubuntu kernel $KVER, headers and busybox (~35 MB)"
 mkdir -p "$WORK/debs" "$OUT"
 cd "$WORK/debs"
 for pkg in linux-image-$KVER-generic linux-headers-$KVER linux-headers-$KVER-generic busybox-static; do
@@ -26,12 +30,12 @@ rm -rf "$WORK/x" && mkdir -p "$WORK/x"
 for d in *.deb; do dpkg-deb -x "$d" "$WORK/x"; done
 KDIR=$WORK/x/usr/src/linux-headers-$KVER-generic
 
-# driver and examples
+step "building tpu.ko and the C examples"
 make -C "$ROOT/driver" KDIR="$KDIR" >/dev/null
 gcc -O2 -Wall -static -o "$WORK/hello_tpu" "$ROOT/examples/hello_tpu.c" "$ROOT/lib/libtpu.c"
 gcc -O2 -Wall -static -o "$WORK/tpu_selftest" "$ROOT/examples/tpu_selftest.c" "$ROOT/lib/libtpu.c"
 
-# initramfs
+step "packing the initramfs"
 R=$WORK/initramfs
 rm -rf "$R" && mkdir -p "$R"/{bin,dev,proc,sys,lib/modules}
 cp "$WORK/x/usr/bin/busybox" "$R/bin/busybox"
